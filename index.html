@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>إدارة الصيدلية</title>
+<meta name="theme-color" content="#1f5d50">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">Rx</div>
+    <div class="brand-txt">
+      <b id="brandName">إدارة الصيدلية</b>
+      <span id="brandSub">شغّال من غير نت</span>
+    </div>
+  </div>
+  <button class="brch" id="lockBtn" title="قفل"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="4.6" y="10.4" width="14.8" height="9.6" rx="2"/><path d="M8.2 10.4V7.6a3.8 3.8 0 0 1 7.6 0v2.8"/></svg></button>
+  <button class="brch" id="branchBtn" title="الفرع">الفرع الرئيسي</button>
+</header>
+
+<main id="view"></main>
+
+<nav class="tabbar" id="tabbar">
+  <button data-route="home" class="tab"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.7 12 3.4l9 7.3"/><path d="M5.6 9.6V20.6h12.8V9.6"/></svg></span><span>الرئيسية</span></button>
+  <button data-route="stock" class="tab"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 7.6 12 3.2l8.8 4.4v8.8L12 20.8 3.2 16.4z"/><path d="M3.2 7.6 12 12l8.8-4.4"/><path d="M12 12v8.8"/></svg></span><span>المخزون</span></button>
+  <button data-route="sell" class="tab"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.2h12v17.6l-3-2-3 2-3-2-3 2z"/><path d="M9 8.4h6M9 12.4h4"/></svg></span><span>بيع</span></button>
+  <button data-route="buy" class="tab"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.4 7.2h10.4v8.6H2.4z"/><path d="M12.8 10.2h3.6l3 3v2.6h-6.6z"/><circle cx="6.2" cy="18" r="1.5"/><circle cx="16.6" cy="18" r="1.5"/></svg></span><span>توريد</span></button>
+  <button data-route="more" class="tab"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></span><span>المزيد</span></button>
+</nav>
+
+<div id="sheetRoot"></div>
+<div id="toast" class="toast"></div>
+<script src="app.js"></script>
+</body>
+</html>
