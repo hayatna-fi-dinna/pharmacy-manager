@@ -143,6 +143,7 @@ async function boot() {
   else {
     try { const raw = localStorage.getItem('pharmpro.db'); if (raw) DB = Object.assign(freshDB(), JSON.parse(raw)); } catch (e) {}
   }
+  if (migrate(DB)) save();
   if (!DB.branches || !DB.branches.length) DB.branches = [{ id: 'b1', name: 'الفرع الرئيسي' }];
   UI.br = DB.settings.branch || DB.branches[0].id;
   $('#brandName').textContent = DB.settings.name || 'إدارة الصيدلية';
@@ -193,9 +194,9 @@ function ensureItem(base, br) {
   if (base[0] === 'c') {
     const c = CAT.items[parseInt(base.slice(1), 10)];
     if (!c) return null;
-    it = { id: key, base, br, name: c[0], nameAr: c[1], size: c[2], form: c[3] >= 0 ? (CAT.forms[c[3]] || '') : '', price: c[4] || 0, cost: 0, qty: 0, min: 0, exp: '', barcode: '', mfr: c[5] || '', ing: c[6] >= 0 ? (CAT.ings[c[6]] || '') : '', cat: 1 };
+    it = { id: key, base, br, name: c[0], nameAr: c[1], size: c[2], form: c[3] >= 0 ? (CAT.forms[c[3]] || '') : '', price: c[4] || 0, cost: 0, qty: 0, min: 0, exp: '', barcode: '', mfr: c[5] || '', ing: c[6] >= 0 ? (CAT.ings[c[6]] || '') : '', cat: 1, unit: 'علبة', unitCfg: { useStrip: false, usePiece: false, stripsPerBox: 1, piecesPerStrip: 1 }, units: [{ k: 'box', n: 'علبة', f: 1 }], baseUnit: 'box', prices: { box: c[4] || 0 }, costPrices: { box: 0 }, batches: [] };
   } else {
-    it = { id: key, base, br, name: '', nameAr: '', size: '', form: '', price: 0, cost: 0, qty: 0, min: 0, exp: '', barcode: '', mfr: '', ing: '', cat: 0 };
+    it = { id: key, base, br, name: '', nameAr: '', size: '', form: '', price: 0, cost: 0, qty: 0, min: 0, exp: '', barcode: '', mfr: '', ing: '', cat: 0, unit: 'علبة', unitCfg: { useStrip: false, usePiece: false, stripsPerBox: 1, piecesPerStrip: 1 }, units: [{ k: 'box', n: 'علبة', f: 1 }], baseUnit: 'box', prices: {}, costPrices: {}, batches: [] };
   }
   DB.items[key] = it;
   return it;
@@ -221,18 +222,176 @@ function expiryStatus(it) {
   return null;
 }
 
+/* ---------- الوحدات: علبة / شريط / جزء ---------- */
+const APP_VER = '2.0';
+const round2 = n => Math.round(num(n) * 100) / 100;
+const qnum = n => String(round2(n));
+function unitCfgOf(it) {
+  const c = (it && it.unitCfg) || {};
+  return {
+    useStrip: !!c.useStrip,
+    usePiece: !!c.usePiece,
+    stripsPerBox: num(c.stripsPerBox) > 0 ? num(c.stripsPerBox) : 1,
+    piecesPerStrip: num(c.piecesPerStrip) > 0 ? num(c.piecesPerStrip) : 1
+  };
+}
+function buildUnits(cfg) {
+  const c = cfg || {};
+  const spb = num(c.stripsPerBox) > 0 ? num(c.stripsPerBox) : 1;
+  const pps = num(c.piecesPerStrip) > 0 ? num(c.piecesPerStrip) : 1;
+  if (c.useStrip && c.usePiece) return [{ k: 'box', n: 'علبة', f: spb * pps }, { k: 'strip', n: 'شريط', f: pps }, { k: 'piece', n: 'جزء', f: 1 }];
+  if (c.useStrip) return [{ k: 'box', n: 'علبة', f: spb }, { k: 'strip', n: 'شريط', f: 1 }];
+  if (c.usePiece) return [{ k: 'box', n: 'علبة', f: pps }, { k: 'piece', n: 'جزء', f: 1 }];
+  return [{ k: 'box', n: 'علبة', f: 1 }];
+}
+function unitsOf(it) {
+  if (!it) return [{ k: 'box', n: 'علبة', f: 1 }];
+  let us = (it.units && it.units.length) ? it.units.slice() : null;
+  if (!us) us = buildUnits(unitCfgOf(it));
+  us.sort((a, b) => num(b.f) - num(a.f));
+  return us;
+}
+function baseKey(it) {
+  const us = unitsOf(it);
+  if (it && it.baseUnit && us.some(u => u.k === it.baseUnit)) return it.baseUnit;
+  return us.length ? us[us.length - 1].k : 'box';
+}
+function unitByKey(it, k) {
+  const us = unitsOf(it);
+  return us.find(u => u.k === k) || us[us.length - 1] || { k: 'box', n: 'علبة', f: 1 };
+}
+function unitFactor(it, k) { return num(unitByKey(it, k).f) || 1; }
+function unitName(it, k) { return unitByKey(it, k).n || 'وحدة'; }
+function pricePer(it, k) {
+  if (it && it.prices && it.prices[k] !== undefined && it.prices[k] !== null && it.prices[k] !== '') return num(it.prices[k]);
+  const b = unitByKey(it, baseKey(it));
+  return round2(num(it.price) * (unitFactor(it, k) / (num(b.f) || 1)));
+}
+function costPer(it, k) {
+  if (it && it.costPrices && it.costPrices[k] !== undefined && it.costPrices[k] !== null && it.costPrices[k] !== '') return num(it.costPrices[k]);
+  const b = unitByKey(it, baseKey(it));
+  return round2(num(it.cost) * (unitFactor(it, k) / (num(b.f) || 1)));
+}
+function qtyText(it, q) {
+  const us = unitsOf(it);
+  let rem = num(q);
+  const neg = rem < 0;
+  if (neg) rem = -rem;
+  const parts = [];
+  us.forEach(u => {
+    const f = num(u.f) || 1;
+    const n = Math.floor((rem + 1e-9) / f);
+    if (n > 0) { parts.push(n + ' ' + u.n); rem -= n * f; }
+  });
+  if (rem > 0.004) parts.push(qnum(rem) + ' ' + (us[us.length - 1] || { n: 'وحدة' }).n);
+  const s = parts.length ? parts.join(' + ') : '0';
+  return neg ? '-' + s : s;
+}
+function boxEq(it, q) {
+  const top = unitsOf(it)[0] || { n: 'علبة', f: 1 };
+  return qnum(num(q) / (num(top.f) || 1)) + ' ' + top.n;
+}
+function unitsHint(units) {
+  const us = (units || []).slice().sort((a, b) => num(b.f) - num(a.f));
+  if (us.length <= 1) return 'علبة بس — لو بتبيع بالشريط أو الجزء فعّلهم فوق.';
+  const top = us[0];
+  return '1 ' + top.n + ' = ' + us.slice(1).map(u => qnum(num(top.f) / (num(u.f) || 1)) + ' ' + u.n).join(' = ');
+}
+function topUnit(it) { return unitsOf(it)[0] || { k: 'box', n: 'علبة', f: 1 }; }
+function topPrice(it) { return pricePer(it, topUnit(it).k); }
+function topCost(it) { return costPer(it, topUnit(it).k); }
+
+/* ---------- الباركود ---------- */
+function barcodeList(it) {
+  if (!it || !it.barcode) return [];
+  return String(it.barcode).split(/[,\s;|]+/).map(s => s.trim()).filter(Boolean);
+}
+function findByBarcode(code, br) {
+  const c = String(code || '').trim();
+  if (!c) return null;
+  const scoped = itemsOf(br === 'all' || !br ? null : br).find(it => barcodeList(it).includes(c));
+  if (scoped) return scoped;
+  return itemsOf(null).find(it => barcodeList(it).includes(c)) || null;
+}
+
+/* ---------- ترحيل البيانات القديمة (بدون ما تضيع) ---------- */
+function supplierTotals(db, id) {
+  const ps = (db.purchases || []).filter(p => p.sup === id);
+  const total = ps.reduce((a, p) => a + num(p.total), 0);
+  const paidInv = ps.reduce((a, p) => a + num(p.paid), 0);
+  const pays = (db.payments || []).filter(x => x.kind === 'supplier' && x.party === id);
+  const paidExtra = pays.reduce((a, x) => a + num(x.amount), 0);
+  const paid = paidInv + paidExtra;
+  return { invoices: ps, payments: pays, count: ps.length, total, paidInv, paidExtra, paid, remaining: Math.max(0, round2(total - paid)) };
+}
+function customerTotals(db, id) {
+  const ss = (db.sales || []).filter(s => s.cust === id);
+  const credit = ss.filter(s => s.method === 'credit');
+  const total = credit.reduce((a, s) => a + num(s.total), 0);
+  const pays = (db.payments || []).filter(x => x.kind === 'customer' && x.party === id);
+  const paid = pays.reduce((a, x) => a + num(x.amount), 0);
+  return { invoices: ss, payments: pays, count: ss.length, total, paid, remaining: Math.max(0, round2(total - paid)) };
+}
+function syncBalances(db) {
+  (db.suppliers || []).forEach(s => { s.balance = supplierTotals(db, s.id).remaining; });
+  (db.customers || []).forEach(c => { c.balance = customerTotals(db, c.id).remaining; });
+}
+function migrate(db) {
+  let changed = false;
+  if (num(db.v) < 2) {
+    for (const k in (db.items || {})) {
+      const it = db.items[k];
+      if (!it.units || !it.units.length) {
+        it.units = [{ k: 'box', n: it.unit || 'علبة', f: 1 }];
+        it.baseUnit = 'box';
+        it.unitCfg = { useStrip: false, usePiece: false, stripsPerBox: 1, piecesPerStrip: 1 };
+        changed = true;
+      }
+      if (!it.prices) { it.prices = {}; it.prices[baseKey(it)] = num(it.price); }
+      if (!it.costPrices) { it.costPrices = {}; it.costPrices[baseKey(it)] = num(it.cost); }
+      if (!it.batches) it.batches = [];
+      it.unit = unitName(it, baseKey(it));
+    }
+    (db.purchases || []).forEach(p => {
+      if (p.disc === undefined) p.disc = 0;
+      if (!p.discType) p.discType = 'amt';
+      if (p.sub === undefined) p.sub = round2(num(p.total) + num(p.disc));
+      (p.lines || []).forEach(l => {
+        if (l.unit === undefined) { l.unit = 'box'; l.f = 1; l.unitName = 'علبة'; }
+        if (l.bonus === undefined) l.bonus = 0;
+        if (l.batch === undefined) l.batch = '';
+      });
+      changed = true;
+    });
+    (db.sales || []).forEach(s => (s.lines || []).forEach(l => {
+      if (l.unit === undefined) { l.unit = 'box'; l.f = 1; l.unitName = 'علبة'; }
+    }));
+    db.v = 2;
+    changed = true;
+  }
+  const before = JSON.stringify((db.suppliers || []).map(s => s.balance)) + JSON.stringify((db.customers || []).map(c => c.balance));
+  syncBalances(db);
+  if (before !== JSON.stringify((db.suppliers || []).map(s => s.balance)) + JSON.stringify((db.customers || []).map(c => c.balance))) changed = true;
+  return changed;
+}
+
 /* ---------- product search ---------- */
 function matchItem(it, q) {
   if (!q) return true;
-  if (it.barcode && it.barcode.toLowerCase() === q) return true;
+  if (barcodeList(it).some(b => b.toLowerCase() === q)) return true;
   return (it.name || '').toLowerCase().includes(q) || (it.nameAr || '').includes(q) || (it.ing || '').toLowerCase().includes(q);
 }
 function searchProducts(q, br, limit = 40) {
   q = (q || '').trim().toLowerCase();
   const out = [];
   const seen = new Set();
+  // الباركود بالظبط الأول
+  if (/^[0-9]{4,}$/.test(q)) {
+    const hit = findByBarcode(q, br);
+    if (hit) { out.push(hit); seen.add(hit.base); }
+  }
   for (const it of itemsOf(br)) {
-    if (matchItem(it, q)) { out.push(it); seen.add(it.base); }
+    if (matchItem(it, q) && !out.includes(it)) { out.push(it); seen.add(it.base); }
     if (out.length >= limit) break;
   }
   if (CAT && out.length < limit) {
@@ -311,14 +470,16 @@ function itemRow(it, opts = {}) {
   const name = it.nameAr || it.name;
   const sub = [it.ing, it.size, it.form].filter(Boolean).join(' · ') || (it.mfr || '');
   const badges = [];
-  if (num(it.qty) > 0) badges.push('<span class="badge ' + st + '">' + money(it.qty) + ' ' + esc(it.unit || 'علبة') + '</span>');
+  const multi = unitsOf(it).length > 1;
+  if (num(it.qty) > 0) badges.push('<span class="badge ' + st + '">' + esc(qtyText(it, it.qty)) + '</span>');
   else badges.push('<span class="badge zero">صفر</span>');
+  if (multi) badges.push('<span class="badge">= ' + esc(boxEq(it, it.qty)) + '</span>');
   if (ex === 'bad') badges.push('<span class="badge bad">منتهي</span>');
   else if (ex === 'exp') badges.push('<span class="badge exp">' + esc(it.exp) + '</span>');
   return '<button class="row" data-key="' + esc(it.id) + '">' +
     '<span class="avatar">' + esc((name || '؟').slice(0, 1)) + '</span>' +
     '<span class="row-main"><span class="row-t"><bdi>' + esc(name) + '</bdi></span><span class="row-s"><bdi>' + esc(sub) + '</bdi></span></span>' +
-    '<span class="row-end"><span class="price">' + money(it.price) + ' <small>ج.م</small></span><span style="display:flex;gap:3px">' + badges.join('') + '</span></span>' +
+    '<span class="row-end"><span class="price">' + money(topPrice(it)) + ' <small>ج.م' + (multi ? '/' + esc(topUnit(it).n) : '') + '</small></span><span style="display:flex;gap:3px">' + badges.join('') + '</span></span>' +
     '</button>';
 }
 
@@ -332,7 +493,7 @@ ROUTES.home = function () {
   const todaySales = sales.filter(s => s.ts.slice(0, 10) === today);
   const monthSales = sales.filter(s => s.ts.slice(0, 7) === mk);
   const sum = a => a.reduce((x, s) => x + num(s.total), 0);
-  const profit = monthSales.reduce((x, s) => x + s.lines.reduce((y, l) => y + (num(l.price) - num(l.cost)) * num(l.qty), 0) - num(s.disc), 0);
+  const profit = monthSales.reduce((x, s) => x + s.lines.reduce((y, l) => y + (num(l.price) - num(l.cost) * (num(l.f) || 1)) * num(l.qty), 0) - num(s.disc), 0);
   const low = its.filter(i => stockStatus(i) === 'low' || (num(i.min) > 0 && num(i.qty) <= num(i.min)));
   const expSoon = its.filter(i => expiryStatus(i) === 'exp');
   const expired = its.filter(i => expiryStatus(i) === 'bad');
@@ -415,7 +576,15 @@ ROUTES.stock.mount = root => {
     inp.oninput = () => { UI.stockQ = inp.value; const pos = inp.selectionStart; render(); const n = $('#stockQ'); if (n) { n.focus(); n.setSelectionRange(pos, pos); } };
   }
   const clr = $('#clrQ', root); if (clr) clr.onclick = () => { UI.stockQ = ''; render(); };
-  const sc = $('#scanQ', root); if (sc) sc.onclick = () => scanSheet(code => { UI.stockQ = code; render(); });
+  const sc = $('#scanQ', root);
+  if (sc) sc.onclick = () => scanSheet(code => {
+    const hit = findByBarcode(code, UI.br);
+    if (hit) { UI.stockQ = ''; openItem(hit.id); }
+    else barcodeNotFound(code, {
+      onNew: bc => { const it = ensureItem('m' + uid(''), UI.br === 'all' ? DB.branches[0].id : UI.br); openItem(it.id, false, { barcode: bc }); },
+      onManual: () => { UI.stockQ = code; render(); }
+    });
+  });
   $$('[data-f]', root).forEach(b => b.onclick = () => { UI.stockFilter = b.dataset.f; render(); });
   $$('[data-key]', root).forEach(b => b.onclick = () => openItem(b.dataset.key));
   $$('[data-cat]', root).forEach(b => b.onclick = () => openItem(itemKey(b.dataset.cat, UI.br === 'all' ? DB.branches[0].id : UI.br), true));
@@ -423,22 +592,45 @@ ROUTES.stock.mount = root => {
 };
 
 /* ================= ITEM SHEET ================= */
-function openItem(key, isNew) {
+function openItem(key, isNew, prefill) {
   let it = null;
   if (key) it = DB.items[key] || ensureItem(baseOf(key), (key.split('@')[1] || UI.br));
   const br = it ? it.br : (UI.br === 'all' ? DB.branches[0].id : UI.br);
-  const v = it || { name: '', nameAr: '', ing: '', mfr: '', size: '', form: '', price: 0, cost: 0, qty: 0, min: 0, exp: '', barcode: '', unit: 'علبة' };
-  const body = (isNew && it ? '<div class="pill-info">ده صنف من كتالوج «معاك في الصيدلية». حدّد الكمية وسعر الشراء والحد الأدنى.</div>' : '') +
+  const cfg0 = unitCfgOf(it || {});
+  const v = it || { name: '', nameAr: '', ing: '', mfr: '', size: '', form: '', price: 0, cost: 0, qty: 0, min: 0, exp: '', barcode: (prefill && prefill.barcode) || '', cat: 0 };
+  const st = { cfg: cfg0, units: buildUnits(cfg0), prices: {}, costs: {} };
+  st.units.forEach(u => {
+    st.prices[u.k] = it ? pricePer(it, u.k) : (u.k === 'box' ? num(v.price) || '' : '');
+    st.costs[u.k] = it ? costPer(it, u.k) : '';
+  });
+  const unitCard = () => '<div class="card" style="box-shadow:none;border:1px solid var(--line);padding:11px;margin-bottom:10px">' +
+    '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px"><b style="font-size:13px">الوحدات</b><span class="muted" style="text-align:left">' + esc(unitsHint(st.units)) + '</span></div>' +
+    '<div class="chips">' +
+      '<button class="chip on" disabled>علبة</button>' +
+      '<button class="chip' + (st.cfg.useStrip ? ' on' : '') + '" id="uStrip">شريط</button>' +
+      '<button class="chip' + (st.cfg.usePiece ? ' on' : '') + '" id="uPiece">جزء</button>' +
+    '</div>' +
+    '<div class="two" style="margin-top:8px">' +
+      '<div class="field" style="margin:0"><label>العلبة فيها كام شريط؟</label><input id="uSpb" inputmode="decimal" value="' + qnum(st.cfg.stripsPerBox) + '"' + (st.cfg.useStrip ? '' : ' disabled') + '></div>' +
+      '<div class="field" style="margin:0"><label>الشريط فيه كام جزء؟</label><input id="uPps" inputmode="decimal" value="' + qnum(st.cfg.piecesPerStrip) + '"' + (st.cfg.usePiece ? '' : ' disabled') + '></div>' +
+    '</div></div>';
+  const priceCard = () => '<div class="card" style="box-shadow:none;border:1px solid var(--line);padding:11px;margin-bottom:10px"><b style="font-size:13px">الأسعار لكل وحدة</b>' +
+    st.units.map(u => '<div class="two" style="margin-top:8px">' +
+      '<div class="field" style="margin:0"><label>بيع ' + esc(u.n) + ' (ج.م)</label><input data-up="' + u.k + '" inputmode="decimal" value="' + (st.prices[u.k] === '' || st.prices[u.k] === undefined ? '' : qnum(st.prices[u.k])) + '"' + (isAdmin() ? '' : ' readonly') + '></div>' +
+      '<div class="field" style="margin:0"><label>شراء ' + esc(u.n) + ' (ج.م)</label><input data-uc="' + u.k + '" inputmode="decimal" value="' + (st.costs[u.k] === '' || st.costs[u.k] === undefined ? '' : qnum(st.costs[u.k])) + '"' + (isAdmin() ? '' : ' readonly') + '></div>' +
+    '</div>').join('') +
+    '<div class="muted" style="margin-top:6px">الكمية بتتخزن بالـ' + esc(st.units[st.units.length - 1].n) + ' والعرض بيتحوّل للعلبة.</div></div>';
+  const body = (isNew && it ? '<div class="pill-info">ده صنف من كتالوج «معاك في الصيدلية». حدّد الوحدات والكمية وسعر الشراء.</div>' : '') +
     '<div class="field"><label>الاسم بالعربي</label><input id="f_ar" value="' + esc(v.nameAr) + '" placeholder="مثال: بنادول اكسترا"></div>' +
     '<div class="field"><label>الاسم بالإنجليزي / الاسم في الفاتورة</label><input id="f_en" value="' + esc(v.name) + '"></div>' +
     '<div class="two"><div class="field"><label>المادة الفعالة</label><input id="f_ing" value="' + esc(v.ing) + '"></div>' +
     '<div class="field"><label>الشركة</label><input id="f_mfr" value="' + esc(v.mfr) + '"></div></div>' +
-    '<div class="two"><div class="field"><label>سعر البيع (ج.م)</label><input id="f_price" inputmode="decimal" value="' + (v.price || '') + '"' + (isAdmin() ? '' : ' readonly') + '></div>' +
-    '<div class="field"><label>سعر الشراء (ج.م)</label><input id="f_cost" inputmode="decimal" value="' + (v.cost || '') + '"' + (isAdmin() ? '' : ' readonly') + '></div></div>' +
-    '<div class="two"><div class="field"><label>الكمية الحالية</label><input id="f_qty" inputmode="decimal" value="' + (v.qty || 0) + '"></div>' +
-    '<div class="field"><label>الحد الأدنى (تنبيه نواقص)</label><input id="f_min" inputmode="decimal" value="' + (v.min || 0) + '"></div></div>' +
+    '<div id="unitsCard">' + unitCard() + '</div>' +
+    '<div id="priceCard">' + priceCard() + '</div>' +
+    '<div class="two"><div class="field"><label>الكمية الحالية (' + esc(st.units[st.units.length - 1].n) + ')</label><input id="f_qty" inputmode="decimal" value="' + (num(v.qty) || 0) + '"></div>' +
+    '<div class="field"><label>الحد الأدنى (تنبيه نواقص)</label><input id="f_min" inputmode="decimal" value="' + (num(v.min) || 0) + '"></div></div>' +
     '<div class="two"><div class="field"><label>تاريخ الانتهاء</label><input id="f_exp" type="month" value="' + esc(v.exp || '') + '"></div>' +
-    '<div class="field"><label>الباركود</label><input id="f_bc" inputmode="numeric" value="' + esc(v.barcode || '') + '"></div></div>' +
+    '<div class="field"><label>الباركود</label><div style="display:flex;gap:6px"><input id="f_bc" inputmode="numeric" value="' + esc(v.barcode || '') + '" style="flex:1"><button class="btn sm soft" id="bcScan" style="flex:none">' + ico('camera', 16) + '</button></div></div></div>' +
     '<div class="two"><div class="field"><label>الحجم / القوة</label><input id="f_size" value="' + esc(v.size || '') + '"></div>' +
     '<div class="field"><label>الفرع</label><select id="f_br">' + DB.branches.map(b => '<option value="' + b.id + '"' + (b.id === br ? ' selected' : '') + '>' + esc(b.name) + '</option>').join('') + '</select></div></div>' +
     '<div class="btnbar"><button class="btn primary block" id="saveItem">حفظ</button></div>' +
@@ -446,14 +638,63 @@ function openItem(key, isNew) {
 
   const close = sheet(isNew ? 'إضافة صنف' : 'الصنف', body, {
     onMount(root) {
+      const bindUnits = () => {
+        const us = $('#uStrip', root), up = $('#uPiece', root);
+        if (us) us.onclick = () => { st.cfg.stripsPerBox = num($('#uSpb', root).value) || 1; st.cfg.piecesPerStrip = num($('#uPps', root).value) || 1; st.cfg.useStrip = !st.cfg.useStrip; redraw(); };
+        if (up) up.onclick = () => { st.cfg.stripsPerBox = num($('#uSpb', root).value) || 1; st.cfg.piecesPerStrip = num($('#uPps', root).value) || 1; st.cfg.usePiece = !st.cfg.usePiece; redraw(); };
+        const spb = $('#uSpb', root); if (spb) spb.onchange = () => { st.cfg.stripsPerBox = num(spb.value) || 1; st.cfg.piecesPerStrip = num($('#uPps', root).value) || 1; redraw(); };
+        const pps = $('#uPps', root); if (pps) pps.onchange = () => { st.cfg.piecesPerStrip = num(pps.value) || 1; st.cfg.stripsPerBox = num($('#uSpb', root).value) || 1; redraw(); };
+      };
+      const bindPrices = () => {
+        $$('[data-up]', root).forEach(inp => inp.onchange = () => { st.prices[inp.dataset.up] = inp.value; });
+        $$('[data-uc]', root).forEach(inp => inp.onchange = () => { st.costs[inp.dataset.uc] = inp.value; });
+      };
+      const redraw = () => {
+        const oldUnits = st.units.map(u => u.k);
+        st.units = buildUnits(st.cfg);
+        st.units.forEach(u => {
+          if (st.prices[u.k] === undefined) st.prices[u.k] = '';
+          if (st.costs[u.k] === undefined) st.costs[u.k] = '';
+        });
+        $('#unitsCard', root).innerHTML = unitCard();
+        $('#priceCard', root).innerHTML = priceCard();
+        bindUnits(); bindPrices();
+        const ql = root.querySelector('label[for], #f_qty');
+        const qty = $('#f_qty', root);
+        if (qty) { const lab = qty.parentElement.querySelector('label'); if (lab) lab.textContent = 'الكمية الحالية (' + st.units[st.units.length - 1].n + ')'; }
+      };
+      bindUnits(); bindPrices();
+      const bc = $('#bcScan', root);
+      if (bc) bc.onclick = () => scanSheet(code => { const f = $('#f_bc', root); if (f) f.value = code; });
       $('#saveItem', root).onclick = () => {
         const g = id => $('#' + id, root).value.trim();
         const target = it || { id: itemKey('m' + uid(''), br), base: 'm' + uid(''), br, cat: 0 };
         const newBr = $('#f_br', root).value;
         if (!g('f_ar') && !g('f_en')) { toast('اكتب اسم الصنف'); return; }
+        st.cfg.stripsPerBox = num($('#uSpb', root).value) || 1;
+        st.cfg.piecesPerStrip = num($('#uPps', root).value) || 1;
+        $$('[data-up]', root).forEach(inp => { st.prices[inp.dataset.up] = inp.value; });
+        $$('[data-uc]', root).forEach(inp => { st.costs[inp.dataset.uc] = inp.value; });
+        const newUnits = buildUnits(st.cfg);
+        const newBase = newUnits[newUnits.length - 1].k;
+        const fNew = k => { const u = newUnits.find(x => x.k === k); return u ? (num(u.f) || 1) : 1; };
+        const oldBase = it ? baseKey(it) : newBase;
+        const qRatio = it ? fNew(oldBase) : 1;
         target.nameAr = g('f_ar'); target.name = g('f_en') || g('f_ar'); target.ing = g('f_ing'); target.mfr = g('f_mfr');
-        target.price = num(g('f_price')); target.cost = num(g('f_cost')); target.qty = num(g('f_qty')); target.min = num(g('f_min'));
+        target.qty = round2(num(g('f_qty')) * qRatio); target.min = round2(num(g('f_min')) * qRatio);
         target.exp = g('f_exp'); target.barcode = g('f_bc'); target.size = g('f_size'); target.br = newBr;
+        target.unitCfg = st.cfg; target.units = newUnits; target.baseUnit = newBase;
+        target.unit = unitName(target, newBase);
+        target.prices = {}; target.costPrices = {};
+        newUnits.forEach(u => {
+          const p = st.prices[u.k], c = st.costs[u.k];
+          if (p !== '' && p !== undefined && num(p) > 0) target.prices[u.k] = num(p);
+          if (c !== '' && c !== undefined && num(c) > 0) target.costPrices[u.k] = num(c);
+        });
+        const top = newUnits[0];
+        const pBase = target.prices[newBase] !== undefined ? target.prices[newBase] : (target.prices[top.k] !== undefined ? target.prices[top.k] / (num(top.f) || 1) : 0);
+        const cBase = target.costPrices[newBase] !== undefined ? target.costPrices[newBase] : (target.costPrices[top.k] !== undefined ? target.costPrices[top.k] / (num(top.f) || 1) : 0);
+        target.price = round2(pBase); target.cost = round2(cBase);
         if (it && it.br !== newBr) {
           const nk = itemKey(it.base, newBr);
           if (DB.items[nk]) { toast('الصنف موجود في الفرع ده بالفعل'); return; }
@@ -484,7 +725,7 @@ function renderCart() {
   if (!CART.lines.length) { box.innerHTML = '<div class="empty">السلة فاضية — دوّر على صنف فوق</div>'; }
   else {
     box.innerHTML = CART.lines.map((l, i) =>
-      '<div class="line"><div class="lm"><b><bdi>' + esc(l.name) + '</bdi></b><span>' + money(l.price) + ' ج.م × ' + l.qty + ' = ' + money(num(l.price) * num(l.qty)) + '</span></div>' +
+      '<div class="line"><div class="lm"><b><bdi>' + esc(l.name) + '</bdi></b><span>' + money(l.price) + ' ج.م × ' + qnum(l.qty) + ' ' + esc(l.unitName || 'علبة') + ' = ' + money(num(l.price) * num(l.qty)) + '</span></div>' +
       '<div class="qty-box"><button data-dec="' + i + '">−</button><input data-q="' + i + '" inputmode="decimal" value="' + l.qty + '"><button data-inc="' + i + '">＋</button></div></div>').join('');
   }
   $$('[data-inc]', box).forEach(b => b.onclick = () => { CART.lines[+b.dataset.inc].qty = num(CART.lines[+b.dataset.inc].qty) + 1; renderCart(); renderTotals(); });
@@ -512,11 +753,11 @@ function saveSale() {
   const cust = DB.customers.find(c => c.id === CART.cust);
   const sale = {
     id: uid('s'), ts: new Date().toISOString(), br, cust: CART.cust || '', custName: cust ? cust.name : 'عميل نقدي',
-    lines: CART.lines.map(l => ({ key: l.key, name: l.name, qty: num(l.qty), price: num(l.price), cost: num(l.cost) })),
+    lines: CART.lines.map(l => ({ key: l.key, name: l.name, unit: l.unit, unitName: l.unitName, f: num(l.f) || 1, qty: num(l.qty), price: num(l.price), cost: num(l.cost) })),
     total, disc: num(CART.disc), method: CART.method, by: SESSION ? SESSION.name : ''
   };
-  CART.lines.forEach(l => { const it = DB.items[l.key]; if (it) it.qty = num(it.qty) - num(l.qty); });
-  if (CART.method === 'credit' && cust) cust.balance = num(cust.balance) + total;
+  CART.lines.forEach(l => { const it = DB.items[l.key]; if (it) it.qty = round2(num(it.qty) - num(l.qty) * (num(l.f) || 1)); });
+  if (CART.method === 'credit' && cust) cust.balance = round2(num(cust.balance) + total);
   DB.sales.push(sale);
   save();
   CART = { lines: [], cust: '', method: 'cash', disc: 0 };
@@ -544,100 +785,210 @@ ROUTES.sell.mount = function (root) {
         const c = r.c;
         return '<button class="row" data-add-cat="' + r.base + '"><span class="avatar">＋</span><span class="row-main"><span class="row-t"><bdi>' + esc(c[1] || c[0]) + '</bdi></span><span class="row-s"><bdi>' + esc([c[6] >= 0 ? CAT.ings[c[6]] : '', c[2]].filter(Boolean).join(' · ')) + '</bdi></span></span><span class="row-end"><span class="price">' + money(c[4]) + ' <small>ج.م</small></span><span class="badge zero">مش في المخزون</span></span></button>';
       }
-      return '<button class="row" data-add="' + esc(r.id) + '"><span class="avatar">' + esc((r.nameAr || r.name || '؟').slice(0, 1)) + '</span><span class="row-main"><span class="row-t"><bdi>' + esc(r.nameAr || r.name) + '</bdi></span><span class="row-s"><bdi>' + esc([r.ing, r.size].filter(Boolean).join(' · ')) + '</bdi></span></span><span class="row-end"><span class="price">' + money(r.price) + ' <small>ج.م</small></span><span class="badge ' + stockStatus(r) + '">رصيد ' + money(r.qty) + '</span></span></button>';
+      const multi = unitsOf(r).length > 1;
+      return '<button class="row" data-add="' + esc(r.id) + '"><span class="avatar">' + esc((r.nameAr || r.name || '؟').slice(0, 1)) + '</span><span class="row-main"><span class="row-t"><bdi>' + esc(r.nameAr || r.name) + '</bdi></span><span class="row-s"><bdi>' + esc([r.ing, r.size].filter(Boolean).join(' · ')) + '</bdi></span></span><span class="row-end"><span class="price">' + money(topPrice(r)) + ' <small>ج.م' + (unitsOf(r).length > 1 ? '/' + esc(topUnit(r).n) : '') + '</small></span><span class="badge ' + stockStatus(r) + '">رصيد ' + esc(qtyText(r, r.qty)) + '</span></span></button>';
     }).join('') : '<div class="empty">مفيش نتايج</div>';
     $$('[data-add]', res).forEach(b => b.onclick = () => addToCart(b.dataset.add));
     $$('[data-add-cat]', res).forEach(b => b.onclick = () => { const it = ensureItem(b.dataset.addCat, UI.br === 'all' ? DB.branches[0].id : UI.br); if (it) addToCart(it.id); });
   };
   q.oninput = () => { clearTimeout(t); t = setTimeout(draw, 120); };
   $('#posClr', root).onclick = () => { q.value = ''; draw(); q.focus(); };
-  const ps = $('#posScan', root); if (ps) ps.onclick = () => scanSheet(code => { q.value = code; draw(); const hit = document.querySelector('#posRes .row'); if (hit) hit.click(); });
+  const ps = $('#posScan', root);
+  if (ps) ps.onclick = () => scanSheet(code => {
+    const hit = findByBarcode(code, UI.br);
+    if (hit) { addToCart(hit.id); q.value = ''; draw(); toast('اتضاف: ' + (hit.nameAr || hit.name)); }
+    else barcodeNotFound(code, {
+      onNew: bc => { const it = ensureItem('m' + uid(''), UI.br === 'all' ? DB.branches[0].id : UI.br); openItem(it.id, false, { barcode: bc }); },
+      onManual: () => { q.value = code; draw(); q.focus(); }
+    });
+  });
   $('#clearCart', root).onclick = () => { CART.lines = []; renderCart(); };
   $('#posCust', root).onchange = e => { CART.cust = e.target.value; };
   draw(); renderCart();
   function addToCart(key) {
     const it = DB.items[key]; if (!it) return;
-    const line = CART.lines.find(l => l.key === key);
-    if (line) line.qty = num(line.qty) + 1;
-    else CART.lines.push({ key, name: it.nameAr || it.name, qty: 1, price: num(it.price), cost: num(it.cost) });
-    renderCart();
+    pickUnit(it, (uk) => {
+      const f = unitFactor(it, uk);
+      const line = CART.lines.find(l => l.key === key && l.unit === uk);
+      if (line) line.qty = num(line.qty) + 1;
+      else CART.lines.push({ key, name: it.nameAr || it.name, unit: uk, unitName: unitName(it, uk), f, qty: 1, price: pricePer(it, uk), cost: num(it.cost) });
+      renderCart();
+    });
   }
 };
 
+function pickUnit(it, cb) {
+  const us = unitsOf(it);
+  if (us.length <= 1) { cb(baseKey(it)); return; }
+  const nm = it.nameAr || it.name;
+  sheet('الوحدة — ' + nm,
+    '<div class="chips">' + us.map(u => '<button class="chip" data-uu="' + u.k + '">' + esc(u.n) + ' · ' + money(pricePer(it, u.k)) + ' ج.م</button>').join('') + '</div>' +
+    '<div class="pill-info" style="margin-top:10px">' + esc(unitsHint(us)) + ' — الرصيد: ' + esc(qtyText(it, it.qty)) + '</div>', {
+    onMount(r, close) {
+      $$('[data-uu]', r).forEach(b => b.onclick = () => { close(); cb(b.dataset.uu); });
+    }
+  });
+}
+
 /* ================= PURCHASE ================= */
-let PUR = { sup: '', lines: [], paid: '' };
-function purTotal() { return PUR.lines.reduce((x, l) => x + num(l.cost) * num(l.qty), 0); }
-function renderPur() {
+let PUR = { sup: '', lines: [], paid: '', disc: '', discType: 'amt' };
+function purCalc() {
+  const sub = PUR.lines.reduce((a, l) => a + num(l.qty) * num(l.cost), 0);
+  const d = PUR.discType === 'pct' ? sub * num(PUR.disc) / 100 : num(PUR.disc);
+  const disc = Math.min(Math.max(0, d), sub);
+  const total = round2(sub - disc);
+  const paid = PUR.paid === '' ? total : num(PUR.paid);
+  return { sub: round2(sub), disc: round2(disc), total, paid, due: Math.max(0, round2(total - paid)) };
+}
+const lineTotal = l => round2(num(l.qty) * num(l.cost));
+function purStockHint(it, l) {
+  const base = round2((num(l.qty) + num(l.bonus || 0)) * (num(l.f) || unitFactor(it, l.unit)));
+  return 'هيدخل المخزون: ' + qtyText(it, base) + (num(l.bonus) ? ' (منهم بونص ' + qnum(l.bonus) + ' ' + unitName(it, l.unit) + ')' : '');
+}
+function renderPurLines() {
   const box = $('#purLines'); if (!box) return;
-  box.innerHTML = PUR.lines.length ? PUR.lines.map((l, i) =>
-    '<div class="line"><div class="lm"><b><bdi>' + esc(l.name) + '</bdi></b><span>' + money(l.cost) + ' ج.م × ' + l.qty + ' = ' + money(num(l.cost) * num(l.qty)) + (l.exp ? ' · ' + esc(l.exp) : '') + '</span></div>' +
-    '<div class="qty-box"><button data-pdec="' + i + '">−</button><input data-pq="' + i + '" inputmode="decimal" value="' + l.qty + '"><button data-pinc="' + i + '">＋</button></div></div>').join('') : '<div class="empty">ضيف أصناف الفاتورة من البحث فوق</div>';
-  $$('[data-pinc]', box).forEach(b => b.onclick = () => { PUR.lines[+b.dataset.pinc].qty = num(PUR.lines[+b.dataset.pinc].qty) + 1; renderPur(); });
-  $$('[data-pdec]', box).forEach(b => b.onclick = () => { const i = +b.dataset.pdec; PUR.lines[i].qty = num(PUR.lines[i].qty) - 1; if (PUR.lines[i].qty <= 0) PUR.lines.splice(i, 1); renderPur(); });
-  $$('[data-pq]', box).forEach(inp => inp.onchange = () => { const i = +inp.dataset.pq; PUR.lines[i].qty = Math.max(0, num(inp.value)); if (!PUR.lines[i].qty) PUR.lines.splice(i, 1); renderPur(); });
-  const tot = purTotal();
-  const paid = PUR.paid === '' ? tot : num(PUR.paid);
-  $('#purTot').innerHTML = '<div class="tot"><span>إجمالي الفاتورة</span><b>' + money(tot) + ' ج.م</b></div>' +
-    '<div class="tot"><span>المدفوع للمورد</span><input id="purPaid" inputmode="decimal" style="width:100px;text-align:center;border:1px solid var(--line);border-radius:9px;padding:6px" value="' + (PUR.paid === '' ? tot : PUR.paid) + '"></div>' +
-    '<div class="tot big"><span>الباقي على الصيدلية</span><b>' + money(Math.max(0, tot - paid)) + ' ج.م</b></div>' +
+  if (!PUR.lines.length) { box.innerHTML = '<div class="empty">ضيف أصناف الفاتورة من البحث فوق</div>'; return; }
+  box.innerHTML = PUR.lines.map((l, i) => {
+    const it = DB.items[l.key] || { units: [{ k: 'box', n: 'علبة', f: 1 }], baseUnit: 'box' };
+    const us = unitsOf(it);
+    return '<div class="pline">' +
+      '<div class="pline-h"><b><bdi>' + esc(l.name) + '</bdi></b><button class="pline-x" data-pdel="' + i + '">✕</button></div>' +
+      '<div class="three">' +
+        '<div class="field"><label>الوحدة</label><select data-pu="' + i + '">' + us.map(u => '<option value="' + u.k + '"' + (l.unit === u.k ? ' selected' : '') + '>' + esc(u.n) + '</option>').join('') + '</select></div>' +
+        '<div class="field"><label>الكمية</label><input data-pq="' + i + '" inputmode="decimal" value="' + l.qty + '"></div>' +
+        '<div class="field"><label>سعر الشراء</label><input data-pc="' + i + '" inputmode="decimal" value="' + l.cost + '"></div>' +
+      '</div>' +
+      '<div class="two">' +
+        '<div class="field"><label>بونص (مجاني)</label><input data-pb="' + i + '" inputmode="decimal" value="' + (num(l.bonus) ? l.bonus : '') + '" placeholder="0"></div>' +
+        '<div class="field"><label>رقم التشغيلة (Batch)</label><input data-pba="' + i + '" value="' + esc(l.batch || '') + '"></div>' +
+      '</div>' +
+      '<div class="two">' +
+        '<div class="field"><label>تاريخ الانتهاء</label><input data-pe="' + i + '" type="month" value="' + esc(l.exp || '') + '"></div>' +
+        '<div class="field"><label>إجمالي السطر</label><div class="pline-t" id="plt' + i + '">' + money(lineTotal(l)) + ' ج.م</div></div>' +
+      '</div>' +
+      '<div class="muted" id="plb' + i + '">' + esc(purStockHint(it, l)) + '</div>' +
+    '</div>';
+  }).join('');
+  const redrawLine = i => {
+    const it = DB.items[PUR.lines[i].key];
+    const a = $('#plt' + i), b = $('#plb' + i);
+    if (a) a.textContent = money(lineTotal(PUR.lines[i])) + ' ج.م';
+    if (b && it) b.textContent = purStockHint(it, PUR.lines[i]);
+  };
+  $$('[data-pdel]', box).forEach(x => x.onclick = () => { PUR.lines.splice(+x.dataset.pdel, 1); renderPurLines(); renderPurTotals(); });
+  $$('[data-pu]', box).forEach(s => s.onchange = () => {
+    const i = +s.dataset.pu, it = DB.items[PUR.lines[i].key];
+    PUR.lines[i].unit = s.value;
+    PUR.lines[i].f = unitFactor(it, s.value);
+    PUR.lines[i].unitName = unitName(it, s.value);
+    const c = costPer(it, s.value);
+    if (c > 0) PUR.lines[i].cost = c;
+    renderPurLines(); renderPurTotals();
+  });
+  $$('[data-pq]', box).forEach(inp => inp.oninput = () => { const i = +inp.dataset.pq; PUR.lines[i].qty = num(inp.value); redrawLine(i); renderPurTotals(); });
+  $$('[data-pc]', box).forEach(inp => inp.oninput = () => { const i = +inp.dataset.pc; PUR.lines[i].cost = num(inp.value); redrawLine(i); renderPurTotals(); });
+  $$('[data-pb]', box).forEach(inp => inp.oninput = () => { const i = +inp.dataset.pb; PUR.lines[i].bonus = num(inp.value); redrawLine(i); });
+  $$('[data-pba]', box).forEach(inp => inp.oninput = () => { PUR.lines[+inp.dataset.pba].batch = inp.value; });
+  $$('[data-pe]', box).forEach(inp => inp.onchange = () => { PUR.lines[+inp.dataset.pe].exp = inp.value; });
+}
+function renderPurTotals() {
+  const box = $('#purTot'); if (!box) return;
+  const c = purCalc();
+  box.innerHTML =
+    '<div class="tot"><span>إجمالي الأصناف</span><b>' + money(c.sub) + ' ج.م</b></div>' +
+    '<div class="tot"><span>خصم (خصم المورد)</span><span style="display:flex;gap:6px;align-items:center"><input id="purDisc" inputmode="decimal" style="width:86px;text-align:center;border:1px solid var(--line);border-radius:9px;padding:6px" value="' + (PUR.disc === '' ? '' : PUR.disc) + '" placeholder="0"><button class="btn sm ' + (PUR.discType === 'pct' ? 'primary' : 'soft') + '" id="purDiscType" style="min-width:44px">' + (PUR.discType === 'pct' ? '%' : 'ج.م') + '</button></span></div>' +
+    '<div class="tot"><span>الإجمالي بعد الخصم</span><b>' + money(c.total) + ' ج.م</b></div>' +
+    '<div class="tot"><span>المدفوع للمورد</span><input id="purPaid" inputmode="decimal" style="width:100px;text-align:center;border:1px solid var(--line);border-radius:9px;padding:6px" value="' + (PUR.paid === '' ? c.total : PUR.paid) + '"></div>' +
+    '<div class="tot big"><span>الباقي على الصيدلية</span><b>' + money(c.due) + ' ج.م</b></div>' +
     '<div class="btnbar"><button class="btn primary block" id="savePur">حفظ التوريد</button></div>';
-  $('#purPaid').onchange = e => { PUR.paid = e.target.value; renderPur(); };
+  $('#purDisc').onchange = e => { PUR.disc = e.target.value; renderPurTotals(); };
+  $('#purDiscType').onclick = () => { PUR.discType = PUR.discType === 'pct' ? 'amt' : 'pct'; renderPurTotals(); };
+  $('#purPaid').onchange = e => { PUR.paid = e.target.value; renderPurTotals(); };
   $('#savePur').onclick = savePurchase;
 }
 function savePurchase() {
   if (!PUR.lines.length) { toast('مفيش أصناف'); return; }
   const br = UI.br === 'all' ? DB.branches[0].id : UI.br;
-  const tot = purTotal();
-  const paid = PUR.paid === '' ? tot : num(PUR.paid);
+  const c = purCalc();
   const sup = DB.suppliers.find(s => s.id === PUR.sup);
-  const p = { id: uid('p'), ts: new Date().toISOString(), by: SESSION ? SESSION.name : '', br, sup: PUR.sup || '', supName: sup ? sup.name : 'مورد نقدي', lines: PUR.lines.map(l => ({ key: l.key, name: l.name, qty: num(l.qty), cost: num(l.cost), exp: l.exp || '' })), total: tot, paid, due: Math.max(0, tot - paid) };
+  const p = {
+    id: uid('p'), ts: new Date().toISOString(), by: SESSION ? SESSION.name : '', br,
+    sup: PUR.sup || '', supName: sup ? sup.name : 'مورد نقدي',
+    lines: PUR.lines.map(l => ({ key: l.key, name: l.name, unit: l.unit, unitName: l.unitName, f: num(l.f) || 1, qty: num(l.qty), cost: num(l.cost), bonus: num(l.bonus || 0), exp: l.exp || '', batch: l.batch || '' })),
+    sub: c.sub, disc: c.disc, discType: PUR.discType, total: c.total, paid: c.paid, due: c.due
+  };
   PUR.lines.forEach(l => {
     const it = DB.items[l.key]; if (!it) return;
-    it.qty = num(it.qty) + num(l.qty);
-    it.cost = num(l.cost) || it.cost;
-    if (l.exp) it.exp = l.exp;
+    const f = num(l.f) || unitFactor(it, l.unit);
+    const addBase = round2((num(l.qty) + num(l.bonus || 0)) * f);
+    const cBase = f > 0 ? num(l.cost) / f : 0;
+    const oldQ = num(it.qty), oldC = num(it.cost);
+    const newQ = oldQ + addBase;
+    it.cost = round2(newQ > 0 ? ((oldQ > 0 ? oldQ * oldC : 0) + addBase * cBase) / newQ : cBase);
+    it.costPrices = it.costPrices || {};
+    it.costPrices[l.unit] = num(l.cost);
+    it.costPrices[baseKey(it)] = it.cost;
+    it.qty = round2(newQ);
+    if (l.exp) {
+      it.batches = it.batches || [];
+      it.batches.push({ batch: l.batch || '', exp: l.exp, qty: addBase, ts: p.ts });
+      if (!it.exp || l.exp < it.exp) it.exp = l.exp;
+    }
   });
-  if (sup && p.due > 0) sup.balance = num(sup.balance) + p.due;
-  DB.purchases.push(p); save();
-  PUR = { sup: '', lines: [], paid: '' };
-  render(); toast('تم التوريد — ' + money(tot) + ' ج.م');
+  DB.purchases.push(p);
+  if (sup) sup.balance = supplierTotals(DB, sup.id).remaining;
+  save();
+  PUR = { sup: PUR.sup, lines: [], paid: '', disc: '', discType: 'amt' };
+  render(); toast('تم التوريد — ' + money(c.total) + ' ج.م');
 }
 ROUTES.buy = function () {
-  const sups = DB.suppliers.map(s => '<option value="' + s.id + '"' + (PUR.sup === s.id ? ' selected' : '') + '>' + esc(s.name) + '</option>').join('');
+  const sups = DB.suppliers.map(s => '<option value="' + s.id + '"' + (PUR.sup === s.id ? ' selected' : '') + '>' + esc(s.name) + (num(s.balance) ? ' — عليه ' + money(s.balance) : '') + '</option>').join('');
   return '<div class="field"><label>المورد</label><select id="purSup"><option value="">مورد نقدي</option>' + sups + '</select></div>' +
-    '<div style="display:flex;justify-content:flex-start"><button class="btn sm soft" id="newSup" style="margin-bottom:10px">＋ مورد جديد</button></div>' +
-    '<div class="search sec"><span class="ic">🔍</span><input id="purQ" placeholder="دوّر على الصنف اللي جاي في التوريد…" autocomplete="off"></div>' +
+    '<div style="display:flex;justify-content:flex-start;gap:8px"><button class="btn sm soft" id="newSup" style="margin-bottom:10px">＋ مورد جديد</button><button class="btn sm soft" id="supAcc" style="margin-bottom:10px">حساب المورد</button></div>' +
+    '<div class="search sec"><span class="ic">🔍</span><input id="purQ" placeholder="دوّر على الصنف اللي جاي في التوريد…" autocomplete="off"><button class="clr" id="purScan" title="قراءة باركود">' + ico('camera', 16) + '</button></div>' +
     '<div id="purRes" class="list" style="margin-bottom:12px"></div>' +
     '<div class="sec-h"><h2>أصناف الفاتورة</h2><button class="link" id="purClear">تفريغ</button></div>' +
-    '<div class="card" id="purLines"></div>' +
+    '<div id="purLines"></div>' +
     '<div class="card" id="purTot"></div>' +
     '<div class="sec-h"><h2>آخر التوريدات</h2></div>' +
-    '<div class="list">' + (DB.purchases.slice(-6).reverse().map(p => '<div class="row"><span class="avatar">🚚</span><span class="row-main"><span class="row-t">' + esc(p.supName) + '</span><span class="row-s">' + esc(p.ts.slice(0, 10)) + ' · ' + p.lines.length + ' صنف' + (num(p.due) ? ' · باقي ' + money(p.due) : '') + '</span></span><span class="row-end"><span class="price">' + money(p.total) + '</span></span></div>').join('') || '<div class="empty">مفيش توريدات لسه</div>') + '</div>';
+    '<div class="list">' + (DB.purchases.slice(-6).reverse().map(p => '<button class="row" data-pur="' + p.id + '"><span class="avatar">🚚</span><span class="row-main"><span class="row-t">' + esc(p.supName) + '</span><span class="row-s">' + esc(p.ts.slice(0, 10)) + ' · ' + p.lines.length + ' صنف' + (num(p.disc) ? ' · خصم ' + money(p.disc) : '') + (num(p.due) ? ' · باقي ' + money(p.due) : '') + '</span></span><span class="row-end"><span class="price">' + money(p.total) + '</span></span></button>').join('') || '<div class="empty">مفيش توريدات لسه</div>') + '</div>';
 };
 ROUTES.buy.mount = function (root) {
   const q = $('#purQ', root), res = $('#purRes', root);
   $('#purSup', root).onchange = e => { PUR.sup = e.target.value; };
   $('#newSup', root).onclick = () => partyForm('supplier', () => { render(); });
-  $('#purClear', root).onclick = () => { PUR.lines = []; renderPur(); };
+  $('#supAcc', root).onclick = () => { if (PUR.sup) partyDetail('supplier', PUR.sup); else toast('اختار المورد الأول'); };
+  $('#purClear', root).onclick = () => { PUR.lines = []; renderPurLines(); renderPurTotals(); };
+  $$('[data-pur]', root).forEach(b => b.onclick = () => purchaseDetail(b.dataset.pur));
   let t = null;
   const draw = () => {
     if (!q.value.trim()) { res.innerHTML = '<div class="empty">اكتب أول حرفين من اسم الصنف</div>'; return; }
     const list = searchProducts(q.value, UI.br, 12);
     res.innerHTML = list.length ? list.map(r => {
       if (r.ghost) { const c = r.c; return '<button class="row" data-pcat="' + r.base + '"><span class="avatar">＋</span><span class="row-main"><span class="row-t"><bdi>' + esc(c[1] || c[0]) + '</bdi></span><span class="row-s"><bdi>' + esc([c[6] >= 0 ? CAT.ings[c[6]] : '', c[2]].filter(Boolean).join(' · ')) + '</bdi></span></span><span class="row-end"><span class="price">' + money(c[4]) + '</span></span></button>'; }
-      return '<button class="row" data-padd="' + esc(r.id) + '"><span class="avatar">' + esc((r.nameAr || r.name || '؟').slice(0, 1)) + '</span><span class="row-main"><span class="row-t"><bdi>' + esc(r.nameAr || r.name) + '</bdi></span><span class="row-s">آخر شراء ' + money(r.cost) + ' · رصيد ' + money(r.qty) + '</span></span><span class="row-end"><span class="badge ' + stockStatus(r) + '">' + money(r.qty) + '</span></span></button>';
+      return '<button class="row" data-padd="' + esc(r.id) + '"><span class="avatar">' + esc((r.nameAr || r.name || '؟').slice(0, 1)) + '</span><span class="row-main"><span class="row-t"><bdi>' + esc(r.nameAr || r.name) + '</bdi></span><span class="row-s">آخر شراء ' + money(topCost(r)) + ' / ' + esc(topUnit(r).n) + ' · رصيد ' + esc(qtyText(r, r.qty)) + '</span></span><span class="row-end"><span class="badge ' + stockStatus(r) + '">' + esc(qtyText(r, r.qty)) + '</span></span></button>';
     }).join('') : '<div class="empty">مفيش نتايج</div>';
     $$('[data-padd]', res).forEach(b => b.onclick = () => addPur(b.dataset.padd));
     $$('[data-pcat]', res).forEach(b => b.onclick = () => { const it = ensureItem(b.dataset.pcat, UI.br === 'all' ? DB.branches[0].id : UI.br); if (it) addPur(it.id); });
   };
   q.oninput = () => { clearTimeout(t); t = setTimeout(draw, 120); };
-  draw(); renderPur();
+  const ps = $('#purScan', root);
+  if (ps) ps.onclick = () => scanSheet(code => {
+    const hit = findByBarcode(code, UI.br);
+    if (hit) { addPur(hit.id); toast('اتضاف: ' + (hit.nameAr || hit.name)); }
+    else barcodeNotFound(code, {
+      onNew: bc => { const it = ensureItem('m' + uid(''), UI.br === 'all' ? DB.branches[0].id : UI.br); openItem(it.id, false, { barcode: bc }); },
+      onManual: () => { q.value = code; draw(); q.focus(); }
+    });
+  });
+  renderPurLines(); renderPurTotals(); draw();
   function addPur(key) {
     const it = DB.items[key]; if (!it) return;
+    const uk = topUnit(it).k;
     const l = PUR.lines.find(x => x.key === key);
     if (l) l.qty = num(l.qty) + 1;
-    else PUR.lines.push({ key, name: it.nameAr || it.name, qty: 1, cost: num(it.cost) || num(it.price), exp: it.exp || '' });
-    renderPur();
+    else PUR.lines.push({ key, name: it.nameAr || it.name, unit: uk, unitName: unitName(it, uk), f: unitFactor(it, uk), qty: 1, cost: num(costPer(it, uk)) || num(pricePer(it, uk)), bonus: 0, exp: it.exp || '', batch: '' });
+    renderPurLines(); renderPurTotals();
   }
 };
 
@@ -646,7 +997,7 @@ ROUTES.buy.mount = function (root) {
 function invoiceHTML(sale) {
   const d = new Date(sale.ts);
   const dt = dstr(d) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
-  const rows = sale.lines.map((l, i) => '<tr><td>' + (i + 1) + '</td><td>' + esc(l.name) + '</td><td>' + money(l.qty) + '</td><td>' + money(l.price) + '</td><td>' + money(num(l.qty) * num(l.price)) + '</td></tr>').join('');
+  const rows = sale.lines.map((l, i) => '<tr><td>' + (i + 1) + '</td><td>' + esc(l.name) + '</td><td>' + qnum(l.qty) + ' ' + esc(l.unitName || 'علبة') + '</td><td>' + money(l.price) + '</td><td>' + money(num(l.qty) * num(l.price)) + '</td></tr>').join('');
   return '<div class="inv">' +
     '<div class="inv-h"><b>' + esc(DB.settings.name || 'الصيدلية') + '</b><div>' + esc(branchName(sale.br)) + '</div></div>' +
     '<div class="inv-meta"><span>فاتورة رقم: ' + esc(String(sale.id).slice(-6).toUpperCase()) + '</span><span>' + dt + '</span></div>' +
@@ -671,7 +1022,7 @@ function openSale(id) {
     '<div class="kv"><span>الدفع</span><span>' + (s.method === 'credit' ? 'آجل' : 'نقدي') + '</span></div>' +
     '<div class="kv"><span>الفرع</span><span>' + esc(branchName(s.br)) + '</span></div></div>' +
     '<div class="sec-h"><h2>الأصناف</h2></div>' +
-    '<div class="list">' + s.lines.map(l => '<div class="row"><span class="avatar">💊</span><span class="row-main"><span class="row-t">' + esc(l.name) + '</span><span class="row-s">' + money(l.qty) + ' × ' + money(l.price) + ' ج.م</span></span><span class="row-end"><span class="price">' + money(num(l.qty) * num(l.price)) + '</span></span></div>').join('') + '</div>' +
+    '<div class="list">' + s.lines.map(l => '<div class="row"><span class="avatar">💊</span><span class="row-main"><span class="row-t">' + esc(l.name) + '</span><span class="row-s">' + qnum(l.qty) + ' ' + esc(l.unitName || 'علبة') + ' × ' + money(l.price) + ' ج.م</span></span><span class="row-end"><span class="price">' + money(num(l.qty) * num(l.price)) + '</span></span></div>').join('') + '</div>' +
     '<div class="card" style="margin-top:10px"><div class="tot"><span>الإجمالي</span><b>' + money(num(s.total) + num(s.disc)) + ' ج.م</b></div>' + (num(s.disc) ? '<div class="tot"><span>خصم</span><b>' + money(s.disc) + '</b></div>' : '') + '<div class="tot big"><span>المطلوب</span><b>' + money(s.total) + ' ج.م</b></div></div>' +
     '<div class="btnbar"><button class="btn primary block" id="printInv">' + ico('print', 17) + ' طباعة / حفظ PDF</button></div>' +
     '<div class="btnbar"><button class="btn danger" id="delSale">حذف الفاتورة وإرجاع الأصناف</button></div>';
@@ -699,32 +1050,68 @@ ROUTES.sales.mount = root => { bindBranchChips(root); $$('[data-s]', root).forEa
 
 /* ================= BARCODE SCANNER ================= */
 let SCAN = null;
-function stopScan() { if (SCAN) { try { SCAN.stream.getTracks().forEach(t => t.stop()); } catch (e) {} clearInterval(SCAN.timer); SCAN = null; } }
+function stopScan() {
+  if (!SCAN) return;
+  try { if (SCAN.reader && SCAN.reader.reset) SCAN.reader.reset(); } catch (e) {}
+  try { if (SCAN.stream) SCAN.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+  try { if (SCAN.timer) clearInterval(SCAN.timer); } catch (e) {}
+  SCAN = null;
+}
 function scanSheet(onCode) {
-  const supported = 'BarcodeDetector' in window && navigator.mediaDevices;
-  const body = supported
-    ? '<div style="position:relative"><video id="scanVideo" playsinline muted style="width:100%;border-radius:14px;background:#000;aspect-ratio:4/3;object-fit:cover"></video><div style="position:absolute;inset:18% 12%;border:2px solid #ffffffcc;border-radius:12px"></div></div><div class="pill-info" style="margin-top:10px">وجّه الكاميرا على الباركود…</div><div class="btnbar"><button class="btn block" id="scanCancel">إلغاء</button></div>'
-    : '<div class="pill-note">المتصفح ده مش بيدعم قراءة الباركود بالكاميرا. اكتب الباركود في خانة البحث، أو استخدم قارئ باركود USB/بلوتوث (بيكتب الرقم لوحده).</div><div class="btnbar"><button class="btn block" id="scanCancel">تمام</button></div>';
+  const hasCam = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  const hasZX = !!(window.ZXing && window.ZXing.BrowserMultiFormatReader);
+  const body =
+    '<div id="scanLive">' + (hasCam ? '<div class="scanwrap"><video id="scanVideo" playsinline muted></video><div class="scan-frame"></div></div><div class="pill-info" id="scanHint">وجّه الكاميرا على الباركود…</div>' : '<div class="pill-note">المتصفح ده مش بيفتح الكاميرا. اكتب الباركود تحت.</div>') + '</div>' +
+    '<div class="field" style="margin-top:10px"><label>أو اكتب الباركود بإيدك</label><input id="scanManual" inputmode="numeric" placeholder="مثال: 6221005123456"></div>' +
+    '<div class="btnbar"><button class="btn primary block" id="scanGo">بحث بالباركود</button></div>' +
+    '<div class="btnbar"><button class="btn block" id="scanCancel">إلغاء</button></div>';
   const close = sheet('قراءة باركود', body, {
     onClose: stopScan,
     onMount(root) {
-      $('#scanCancel', root).onclick = close;
-      if (!supported) return;
-      navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } }).then(stream => {
-        const v = $('#scanVideo', root);
-        if (!v) { stream.getTracks().forEach(t => t.stop()); return; }
-        v.srcObject = stream; v.play();
-        const det = new BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'itf', 'qr_code'] });
-        SCAN = { stream, timer: setInterval(async () => {
-          try {
-            const codes = await det.detect(v);
-            if (codes && codes.length) { const val = codes[0].rawValue; stopScan(); close(); onCode(val); }
-          } catch (e) {}
-        }, 350) };
-      }).catch(() => {
-        const v = $('#scanVideo', root);
-        if (v) v.outerHTML = '<div class="pill-note">مش قادر أفتح الكاميرا. اتأكد إن المتصفح مسموح له بالكاميرا.</div>';
-      });
+      $('#scanCancel', root).onclick = () => close();
+      const go = v => {
+        const c = String(v || '').trim();
+        if (!c) { toast('اكتب الباركود'); return; }
+        stopScan(); close(); onCode(c);
+      };
+      $('#scanGo', root).onclick = () => go($('#scanManual', root).value);
+      $('#scanManual', root).addEventListener('keydown', e => { if (e.key === 'Enter') go(e.target.value); });
+      const v = $('#scanVideo', root);
+      if (!v || !hasCam) return;
+      const fail = () => { const box = $('#scanLive', root); if (box) box.innerHTML = '<div class="pill-note">مش قادر أفتح الكاميرا. اسمح للمتصفح بالكاميرا أو اكتب الباركود تحت.</div>'; };
+      if (hasZX) {
+        try {
+          const reader = new window.ZXing.BrowserMultiFormatReader();
+          SCAN = { reader };
+          reader.decodeFromConstraints({ video: { facingMode: { ideal: 'environment' } } }, v, res => {
+            if (res) go(res.getText());
+          }).catch(fail);
+        } catch (e) { fail(); }
+      } else if ('BarcodeDetector' in window) {
+        navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } }).then(stream => {
+          v.srcObject = stream; v.play();
+          const det = new BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'itf', 'qr_code'] });
+          SCAN = { stream, timer: setInterval(async () => {
+            try { const codes = await det.detect(v); if (codes && codes.length) go(codes[0].rawValue); } catch (e) {}
+          }, 350) };
+        }).catch(fail);
+      } else {
+        const box = $('#scanLive', root);
+        if (box) box.innerHTML = '<div class="pill-note">قراءة الباركود بالكاميرا مش مدعومة في المتصفح ده. اكتب الباركود تحت، أو استخدم قارئ USB/بلوتوث.</div>';
+      }
+    }
+  });
+}
+function barcodeNotFound(code, opts) {
+  const o = opts || {};
+  sheet('الباركود مش موجود',
+    '<div class="pill-note">الباركود <b>' + esc(code) + '</b> مش مربوط بأي صنف في مخزونك.</div>' +
+    '<div class="btnbar"><button class="btn primary block" id="bnAdd">＋ ضيف صنف جديد بالباركود ده</button></div>' +
+    '<div class="btnbar"><button class="btn block" id="bnManual">أكتب اسم الصنف بنفسي</button></div>' +
+    '<div class="muted" style="margin-top:8px">لما تضيف الصنف الباركود هيتحفظ معاه، والمرة الجاية هيتعرف عليه على طول.</div>', {
+    onMount(r, close) {
+      $('#bnAdd', r).onclick = () => { close(); o.onNew && o.onNew(code); };
+      $('#bnManual', r).onclick = () => { close(); o.onManual && o.onManual(); };
     }
   });
 }
@@ -850,36 +1237,85 @@ function partyForm(kind, done) {
       }
     });
 }
+function partyTotals(kind, id) { return kind === 'supplier' ? supplierTotals(DB, id) : customerTotals(DB, id); }
 function partyDetail(kind, id) {
   const arr = kind === 'customer' ? DB.customers : DB.suppliers;
   const p = arr.find(x => x.id === id); if (!p) return;
-  const ops = kind === 'customer' ? DB.sales.filter(s => s.cust === id) : DB.purchases.filter(s => s.sup === id);
-  const pays = DB.payments.filter(x => x.kind === kind && x.party === id);
-  const body = '<div class="card" style="box-shadow:none;border:1px solid var(--line)"><div class="kv"><span>الرصيد</span><b style="color:var(--danger)">' + money(p.balance) + ' ج.م</b></div>' +
+  const t = partyTotals(kind, id);
+  p.balance = t.remaining;
+  const isSup = kind === 'supplier';
+  const stmt = [];
+  t.invoices.forEach(s => stmt.push({ ts: s.ts, type: 'inv', s }));
+  t.payments.forEach(x => stmt.push({ ts: x.ts, type: 'pay', x }));
+  stmt.sort((a, b) => (a.ts < b.ts ? 1 : -1));
+  const head = '<div class="card" style="box-shadow:none;border:1px solid var(--line)">' +
+    '<div class="kv"><span>' + (isSup ? 'إجمالي التوريدات' : 'إجمالي المبيعات (آجل)') + '</span><b>' + money(t.total) + ' ج.م</b></div>' +
+    '<div class="kv"><span>' + (isSup ? 'إجمالي اللي اتدفع' : 'إجمالي اللي اتحصل') + '</span><b>' + money(t.paid) + ' ج.م</b></div>' +
+    '<div class="kv" style="border-top:1px solid var(--line);margin-top:4px;padding-top:8px"><b>' + (isSup ? 'الباقي (مديونية المورد)' : 'الباقي عليه') + '</b><b style="color:var(--danger)">' + money(t.remaining) + ' ج.م</b></div>' +
     '<div class="kv"><span>الرقم</span><span>' + esc(p.phone || '—') + '</span></div>' +
-    (p.note ? '<div class="kv"><span>ملاحظات</span><span>' + esc(p.note) + '</span></div>' : '') + '</div>' +
-    '<div class="btnbar"><button class="btn soft" id="payBtn">تسجيل دفعة</button><button class="btn" id="callBtn">اتصال</button></div>' +
-    '<div class="sec-h"><h2>' + (kind === 'customer' ? 'فواتيره' : 'توريداته') + '</h2></div>' +
-    '<div class="list">' + (ops.slice(-8).reverse().map(s => '<div class="row"><span class="avatar">' + (kind === 'customer' ? '🧾' : '🚚') + '</span><span class="row-main"><span class="row-t">' + money(s.total) + ' ج.م</span><span class="row-s">' + esc(s.ts.slice(0, 10)) + (kind === 'customer' ? (s.method === 'credit' ? ' · آجل' : ' · نقدي') : '') + '</span></span></div>').join('') || '<div class="empty">مفيش حركات</div>') + '</div>' +
-    '<div class="sec-h"><h2>الدفعات</h2></div>' +
-    '<div class="list">' + (pays.slice(-8).reverse().map(x => '<div class="row"><span class="avatar">💵</span><span class="row-main"><span class="row-t">' + money(x.amount) + ' ج.م</span><span class="row-s">' + esc(x.ts.slice(0, 10)) + ' · ' + esc(x.note || '') + '</span></span></div>').join('') || '<div class="empty">مفيش دفعات</div>') + '</div>' +
+    (p.note ? '<div class="kv"><span>ملاحظات</span><span>' + esc(p.note) + '</span></div>' : '') + '</div>';
+  const body = head +
+    '<div class="btnbar"><button class="btn primary" id="payBtn">تسجيل دفعة</button><button class="btn" id="callBtn">اتصال</button></div>' +
+    '<div class="sec-h"><h2>كشف الحساب</h2><span class="muted">' + stmt.length + ' حركة</span></div>' +
+    '<div class="list">' + (stmt.length ? stmt.map(r => {
+      if (r.type === 'inv') {
+        const s = r.s;
+        const extra = isSup ? (num(s.due) ? ' · باقي ' + money(s.due) : ' · مدفوعة') : (s.method === 'credit' ? ' · آجل' : ' · نقدي');
+        return '<button class="row" data-stinv="' + esc(s.id) + '" data-stkind="' + kind + '"><span class="avatar">' + (isSup ? '🚚' : '🧾') + '</span><span class="row-main"><span class="row-t">' + (isSup ? 'فاتورة توريد' : 'فاتورة') + ' · ' + money(s.total) + ' ج.م</span><span class="row-s">' + esc(String(s.ts).slice(0, 10)) + extra + '</span></span><span class="row-end"><span class="price">' + money(s.total) + '</span></span></button>';
+      }
+      const x = r.x;
+      return '<div class="row"><span class="avatar">💵</span><span class="row-main"><span class="row-t">دفعة · ' + money(x.amount) + ' ج.م</span><span class="row-s">' + esc(String(x.ts).slice(0, 10)) + (x.note ? ' · ' + esc(x.note) : '') + '</span></span><span class="row-end"><span class="price" style="color:var(--ok)">−' + money(x.amount) + '</span></span></div>';
+    }).join('') : '<div class="empty">مفيش حركات لسه</div>') + '</div>' +
     '<div class="btnbar"><button class="btn danger" id="delParty">حذف</button></div>';
-  sheet(p.name, body, {
+  sheet((isSup ? 'حساب المورد — ' : 'حساب العميل — ') + p.name, body, {
     onMount(root, close) {
-      $('#payBtn', root).onclick = () => {
-        const amt = prompt('قيمة الدفعة (ج.م)', '');
-        if (amt === null) return;
-        const a = num(amt); if (a <= 0) return;
-        DB.payments.push({ id: uid('pay'), ts: new Date().toISOString(), by: SESSION ? SESSION.name : '', kind, party: id, amount: a, note: 'دفعة' });
-        p.balance = num(p.balance) - a; save(); close(); partyDetail(kind, id); render(); toast('اتسجلت الدفعة');
-      };
+      $('#payBtn', root).onclick = () => paymentSheet(kind, id, () => { close(); partyDetail(kind, id); render(); });
       $('#callBtn', root).onclick = () => { if (p.phone) location.href = 'tel:' + p.phone; };
       $('#delParty', root).onclick = () => {
         if (!confirm('تحذف ' + p.name + '؟')) return;
         const i = arr.findIndex(x => x.id === id); arr.splice(i, 1); save(); close(); render();
       };
+      $$('[data-stinv]', root).forEach(b => b.onclick = () => {
+        if (b.dataset.stkind === 'supplier') purchaseDetail(b.dataset.stinv); else openSale(b.dataset.stinv);
+      });
     }
   });
+}
+function paymentSheet(kind, id, done) {
+  const arr = kind === 'customer' ? DB.customers : DB.suppliers;
+  const p = arr.find(x => x.id === id); if (!p) return;
+  const t = partyTotals(kind, id);
+  const isSup = kind === 'supplier';
+  sheet('تسجيل دفعة — ' + p.name,
+    '<div class="card" style="box-shadow:none;border:1px solid var(--line)"><div class="kv"><span>الباقي الحالي</span><b>' + money(t.remaining) + ' ج.م</b></div></div>' +
+    '<div class="field"><label>المبلغ (ج.م)</label><input id="payAmt" inputmode="decimal" value="' + (t.remaining ? qnum(t.remaining) : '') + '"></div>' +
+    '<div class="field"><label>ملاحظة</label><input id="payNote" placeholder="' + (isSup ? 'دفعة نقدية / تحويل' : 'تحصيل نقدي') + '"></div>' +
+    '<div class="field"><label>التاريخ</label><input id="payDate" type="date" value="' + dstr() + '"></div>' +
+    '<div class="btnbar"><button class="btn primary block" id="payGo">تسجيل الدفعة</button></div>', {
+    onMount(r, close) {
+      $('#payGo', r).onclick = () => {
+        const a = num($('#payAmt', r).value);
+        if (a <= 0) { toast('اكتب المبلغ'); return; }
+        const d = $('#payDate', r).value || dstr();
+        DB.payments.push({ id: uid('pay'), ts: d + 'T' + new Date().toTimeString().slice(0, 5) + ':00', by: SESSION ? SESSION.name : '', kind, party: id, amount: a, note: $('#payNote', r).value.trim() });
+        p.balance = partyTotals(kind, id).remaining;
+        save(); close(); done && done(); toast('اتسجلت الدفعة');
+      };
+    }
+  });
+}
+function purchaseDetail(id) {
+  const p = DB.purchases.find(x => x.id === id); if (!p) return;
+  const body = '<div class="card" style="box-shadow:none;border:1px solid var(--line)">' +
+    '<div class="kv"><span>المورد</span><b>' + esc(p.supName) + '</b></div>' +
+    '<div class="kv"><span>التاريخ</span><span>' + esc(String(p.ts).slice(0, 16).replace('T', ' ')) + '</span></div>' +
+    '<div class="kv"><span>الفرع</span><span>' + esc(branchName(p.br)) + '</span></div>' +
+    (num(p.disc) ? '<div class="kv"><span>الخصم</span><span>' + money(p.disc) + (p.discType === 'pct' ? ' (' + qnum(p.disc) + '%)' : '') + '</span></div>' : '') +
+    '</div>' +
+    '<div class="sec-h"><h2>الأصناف</h2></div>' +
+    '<div class="list">' + p.lines.map(l => '<div class="row"><span class="avatar">💊</span><span class="row-main"><span class="row-t">' + esc(l.name) + '</span><span class="row-s">' + qnum(l.qty) + ' ' + esc(l.unitName || 'علبة') + ' × ' + money(l.cost) + (num(l.bonus) ? ' · بونص ' + qnum(l.bonus) : '') + (l.batch ? ' · تشغيلة ' + esc(l.batch) : '') + (l.exp ? ' · ' + esc(l.exp) : '') + '</span></span><span class="row-end"><span class="price">' + money(num(l.qty) * num(l.cost)) + '</span></span></div>').join('') + '</div>' +
+    '<div class="card" style="margin-top:10px"><div class="tot"><span>الإجمالي</span><b>' + money(p.total) + ' ج.م</b></div><div class="tot"><span>المدفوع</span><b>' + money(p.paid) + '</b></div><div class="tot big"><span>الباقي</span><b>' + money(p.due) + ' ج.م</b></div></div>';
+  sheet('فاتورة توريد', body, {});
 }
 
 /* ================= STAFF ================= */
@@ -1075,7 +1511,11 @@ ROUTES.price.mount = root => {
     res.innerHTML = list.length ? list.map(r => {
       if (r.ghost) { const c = r.c; return '<div class="card"><div class="row-t" style="font-size:15px"><bdi>' + esc(c[1] || c[0]) + '</bdi></div><div class="row-s" style="margin:3px 0 8px"><bdi>' + esc([c[6] >= 0 ? CAT.ings[c[6]] : '', c[2], c[5]].filter(Boolean).join(' · ')) + '</bdi></div><div class="tot big" style="border:0;margin:0;padding:0"><span style="font-size:13px;color:var(--ink-2)">السعر</span><b style="font-size:22px">' + (c[4] ? money(c[4]) + ' ج.م' : '—') + '</b></div><div class="muted" style="margin-top:4px">مش في مخزونك</div></div>'; }
       const st = stockStatus(r);
-      return '<div class="card"><div class="row-t" style="font-size:15px"><bdi>' + esc(r.nameAr || r.name) + '</bdi></div><div class="row-s" style="margin:3px 0 8px"><bdi>' + esc([r.ing, r.size].filter(Boolean).join(' · ')) + '</bdi></div><div class="tot big" style="border:0;margin:0;padding:0"><span style="font-size:13px;color:var(--ink-2)">السعر</span><b style="font-size:22px">' + money(r.price) + ' ج.م</b></div><div class="kv"><span>الرصيد</span><span class="badge ' + st + '">' + money(r.qty) + '</span></div>' + (r.exp ? '<div class="kv"><span>الانتهاء</span><span>' + esc(r.exp) + '</span></div>' : '') + '</div>';
+      const us = unitsOf(r);
+      const priceLines = us.length > 1
+        ? us.map(u => '<div class="kv"><span>' + esc(u.n) + '</span><span>' + money(pricePer(r, u.k)) + ' ج.م</span></div>').join('')
+        : '<div class="tot big" style="border:0;margin:0;padding:0"><span style="font-size:13px;color:var(--ink-2)">السعر</span><b style="font-size:22px">' + money(pricePer(r, baseKey(r))) + ' ج.م</b></div>';
+      return '<div class="card"><div class="row-t" style="font-size:15px"><bdi>' + esc(r.nameAr || r.name) + '</bdi></div><div class="row-s" style="margin:3px 0 8px"><bdi>' + esc([r.ing, r.size].filter(Boolean).join(' · ')) + '</bdi></div>' + priceLines + '<div class="kv"><span>الرصيد</span><span class="badge ' + st + '">' + esc(qtyText(r, r.qty)) + '</span></div>' + (us.length > 1 ? '<div class="kv"><span>يعادل</span><span>' + esc(boxEq(r, r.qty)) + '</span></div>' : '') + (r.exp ? '<div class="kv"><span>الانتهاء</span><span>' + esc(r.exp) + '</span></div>' : '') + '</div>';
     }).join('') : '<div class="empty">مفيش صنف بالاسم ده</div>';
   };
   q.oninput = () => { clearTimeout(t); t = setTimeout(draw, 120); };
@@ -1136,7 +1576,7 @@ ROUTES.reports = function () {
   const sales = DB.sales.filter(s => (br === 'all' || s.br === br));
   const ms = sales.filter(s => s.ts.slice(0, 7) === mk);
   const tot = ms.reduce((a, s) => a + num(s.total), 0);
-  const profit = ms.reduce((a, s) => a + s.lines.reduce((y, l) => y + (num(l.price) - num(l.cost)) * num(l.qty), 0) - num(s.disc), 0);
+  const profit = ms.reduce((a, s) => a + s.lines.reduce((y, l) => y + (num(l.price) - num(l.cost) * (num(l.f) || 1)) * num(l.qty), 0) - num(s.disc), 0);
   const pur = DB.purchases.filter(p => (br === 'all' || p.br === br) && p.ts.slice(0, 7) === mk).reduce((a, p) => a + num(p.total), 0);
   const exp = itemsOf(br).reduce((a, i) => a + num(i.qty) * num(i.cost || i.price), 0);
   return '<div class="sec">' + branchChips() + '</div>' +
@@ -1182,7 +1622,7 @@ ROUTES.backup.mount = root => {
         const obj = JSON.parse(rd.result);
         if (!obj.items) throw new Error('bad');
         if (!confirm('هيتم استبدال كل البيانات الحالية بالنسخة دي. متأكد؟')) return;
-        DB = Object.assign(freshDB(), obj); save(); render(); toast('تم الاسترجاع');
+        DB = Object.assign(freshDB(), obj); migrate(DB); save(); render(); toast('تم الاسترجاع');
       } catch (err) { toast('الملف مش نسخة صالحة'); }
     };
     rd.readAsText(f);
@@ -1197,7 +1637,8 @@ ROUTES.settings = function () {
     '<div class="btnbar"><button class="btn primary block" id="stSave">حفظ</button></div></div>' +
     '<div class="card sec"><div class="sec-h" style="margin-top:0"><h2>حول</h2></div>' +
     '<div class="muted">برنامج إدارة صيدلية شغّال أوفلاين. كتالوج الأصناف والأسعار من تطبيق «معاك في الصيدلية» (بيانات eg-drugs، رخصة CC BY 4.0). الأسعار استرشادية — عدّلها على أسعارك.</div>' +
-    '<div class="kv" style="margin-top:8px"><span>عدد الأصناف في الكتالوج</span><span>' + (CAT ? CAT.items.length.toLocaleString('en-US') : '—') + '</span></div>' +
+    '<div class="kv" style="margin-top:8px"><span>الإصدار</span><span>' + esc(APP_VER) + '</span></div>' +
+    '<div class="kv"><span>عدد الأصناف في الكتالوج</span><span>' + (CAT ? CAT.items.length.toLocaleString('en-US') : '—') + '</span></div>' +
     '<div class="kv"><span>أصناف في مخزونك</span><span>' + Object.keys(DB.items).length + '</span></div></div>' +
     '<div class="card sec"><div class="btnbar"><button class="btn danger block" id="wipe">مسح كل البيانات والبدء من جديد</button></div></div>';
 };
