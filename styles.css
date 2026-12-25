@@ -71,6 +71,8 @@ bdi{unicode-bidi:isolate}
 .row-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
 .row-t{font-weight:600;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;unicode-bidi:plaintext;text-align:right}
 .row-s{font-size:11.5px;color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;unicode-bidi:plaintext;text-align:right}
+/* الاسم الطويل يتقصّ من آخره (RTL): bdi لازم يشارك في تحديد اتجاه السطر بدل ما يعزله */
+.row-t > bdi,.row-s > bdi{unicode-bidi:normal}
 .row-end{display:flex;flex-direction:column;align-items:flex-start;gap:3px;flex:none}
 .price{font-weight:700;font-size:14px}
 .price small{font-weight:600;font-size:10.5px;color:var(--ink-2)}

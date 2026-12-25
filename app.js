@@ -223,7 +223,7 @@ function expiryStatus(it) {
 }
 
 /* ---------- الوحدات: علبة / شريط / جزء ---------- */
-const APP_VER = '2.0';
+const APP_VER = '2.1';
 const round2 = n => Math.round(num(n) * 100) / 100;
 const qnum = n => String(round2(n));
 function unitCfgOf(it) {
